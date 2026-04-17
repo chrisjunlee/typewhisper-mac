@@ -473,6 +473,29 @@ final class DictationViewModel: ObservableObject {
             }
             .store(in: &cancellables)
 
+        audioRecordingService.$recoveryError
+            .compactMap { $0 }
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] error in
+                guard let self, self.state == .recording, !self.isStopInFlight else { return }
+                self.metadataCaptureTask?.cancel()
+                self.metadataCaptureTask = nil
+                self.urlResolutionTask?.cancel()
+                self.urlResolutionTask = nil
+                self.lastStreamingParams = nil
+                self.audioDuckingService.restoreAudio()
+                self.mediaPlaybackService.resumeIfWePaused()
+                self.streamingHandler.stop()
+                self.stopRecordingTimer()
+
+                let errorMessage = error.localizedDescription
+                self.accessibilityAnnouncementService.announceError(errorMessage)
+                self.cancelActiveDictationSessionIfNeeded(message: errorMessage)
+                self.hotkeyService.cancelDictation()
+                self.showError(errorMessage, category: "recording")
+            }
+            .store(in: &cancellables)
+
         hotkeyService.$currentMode
             .dropFirst()
             .receive(on: DispatchQueue.main)

@@ -36,6 +36,7 @@ enum AudioInputDeviceCompatibility: Sendable, Equatable {
 enum SelectedInputDeviceError: LocalizedError, Sendable, Equatable {
     case unavailable
     case incompatible(AudioInputDeviceCompatibilityIssue)
+    case routingConflict
 
     var errorDescription: String? {
         switch self {
@@ -46,6 +47,11 @@ enum SelectedInputDeviceError: LocalizedError, Sendable, Equatable {
             )
         case .incompatible(let issue):
             return issue.detailText
+        case .routingConflict:
+            return localizedAppText(
+                "The selected microphone conflicts with your current audio routing. Disconnect Bluetooth or choose a different input.",
+                de: "Das ausgewählte Mikrofon kollidiert mit deiner aktuellen Audio-Route. Trenne Bluetooth oder wähle ein anderes Eingabegerät."
+            )
         }
     }
 }
@@ -60,6 +66,12 @@ struct AudioInputDevice: Identifiable, Equatable {
 }
 
 final class AudioDeviceService: ObservableObject, @unchecked Sendable {
+    private let previewNotificationQueue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "com.typewhisper.preview-recovery.notifications"
+        queue.maxConcurrentOperationCount = 1
+        return queue
+    }()
 
     @Published var inputDevices: [AudioInputDevice] = []
     @Published var selectedDeviceUID: String? {
@@ -95,11 +107,13 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
     private var disconnectVerificationTask: Task<Void, Never>?
     private let previewLock = NSLock()
     private let previewRecoveryQueue = DispatchQueue(label: "com.typewhisper.preview-recovery", qos: .userInitiated)
+    private let previewEngineTeardownRetainer = DelayedReleaseRetainer<AVAudioEngine>(label: "com.typewhisper.preview-engine-teardown")
     private let previewRecoveryCoordinator = AudioEngineRecoveryCoordinator()
     private var activePreviewDeviceID: AudioDeviceID?
     private var compatibilityCache: [String: AudioInputDeviceCompatibility] = [:]
     private var isApplyingValidatedSelection = false
     private var isInitializingSelection = false
+    private static let engineTeardownRetentionInterval: TimeInterval = 0.3
 
     private var hasMicrophonePermission: Bool {
         if let hasMicrophonePermissionOverride {
@@ -128,6 +142,7 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
     }
 
     init(initialInputDevices: [AudioInputDevice]? = nil, monitorDeviceChanges: Bool = true, probeCompatibilities: Bool = false) {
+        previewNotificationQueue.underlyingQueue = previewRecoveryQueue
         isInitializingSelection = true
         selectedDeviceUID = UserDefaults.standard.string(forKey: UserDefaultsKeys.selectedInputDeviceUID)
         inputDevices = applyCompatibilityCache(to: initialInputDevices ?? listInputDevices())
@@ -233,6 +248,7 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
         }
         if let engine {
             teardownPreviewEngine(engine)
+            previewEngineTeardownRetainer.retain(engine, for: Self.engineTeardownRetentionInterval)
         }
         isPreviewActive = false
         previewAudioLevel = 0
@@ -270,10 +286,15 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
     }
 
     private func schedulePreviewRecoveryIfNeeded(_ action: AudioEngineRecoveryAction) {
-        guard case .schedule(let generation, let delay) = action else { return }
-
-        previewRecoveryQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
-            self?.performScheduledPreviewRecovery(generation: generation)
+        switch action {
+        case .none, .performImmediateRecovery:
+            return
+        case .schedule(let generation, let delay):
+            previewRecoveryQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                self?.performScheduledPreviewRecovery(generation: generation)
+            }
+        case .fail(let failure):
+            handlePreviewRecoveryFailure(failure)
         }
     }
 
@@ -297,12 +318,45 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
         }
     }
 
+    private func handlePreviewRecoveryFailure(_ failure: AudioEngineRecoveryFailure) {
+        let error: SelectedInputDeviceError
+        switch failure {
+        case .configurationChangeBurstLimitExceeded:
+            logger.error("Preview recovery circuit breaker tripped after repeated configuration changes")
+            error = .routingConflict
+        }
+
+        failActivePreviewDueToRecovery(error)
+    }
+
+    private func failActivePreviewDueToRecovery(_ error: SelectedInputDeviceError) {
+        previewRecoveryCoordinator.transitionToIdle()
+        removePreviewConfigurationObserver()
+        let engine: AVAudioEngine? = previewLock.withLock {
+            let engine = previewEngine
+            previewEngine = nil
+            activePreviewDeviceID = nil
+            return engine
+        }
+        if let engine {
+            teardownPreviewEngine(engine)
+            previewEngineTeardownRetainer.retain(engine, for: Self.engineTeardownRetentionInterval)
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.isPreviewActive = false
+            self.previewAudioLevel = 0
+            self.previewRawLevel = 0
+            self.previewError = error
+        }
+    }
+
     private func installPreviewConfigurationObserver(for engine: AVAudioEngine) {
         removePreviewConfigurationObserver()
         previewConfigChangeObserver = NotificationCenter.default.addObserver(
             forName: .AVAudioEngineConfigurationChange,
             object: engine,
-            queue: nil
+            queue: previewNotificationQueue
         ) { [weak self] _ in
             self?.handlePreviewConfigurationChangeNotification()
         }
@@ -357,8 +411,18 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
         preferredDeviceID: AudioDeviceID?,
         label: String
     ) throws {
+        guard let replacementEngine = replacePreviewEngineForRecoveryIfNeeded(engine) else { return }
+
+        installPreviewConfigurationObserver(for: replacementEngine)
         teardownPreviewEngine(engine)
-        try startPreviewEngineWithRecovery(engine, preferredDeviceID: preferredDeviceID, label: label)
+        previewEngineTeardownRetainer.retain(engine, for: Self.engineTeardownRetentionInterval)
+
+        do {
+            try startPreviewEngineWithRecovery(replacementEngine, preferredDeviceID: preferredDeviceID, label: label)
+        } catch {
+            cleanupAfterFailedPreviewStart(replacementEngine)
+            throw error
+        }
     }
 
     private func configureAndStartPreviewEngine(
@@ -374,12 +438,15 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
         let format = inputNode.outputFormat(forBus: 0)
         logger.info("\(label, privacy: .public) input format: sampleRate=\(format.sampleRate), channels=\(format.channelCount)")
         try validateInputFormat(format, for: preferredDeviceID)
+        let currentInputFormat = inputNode.outputFormat(forBus: 0)
+        try validatePreviewTapInstallationPreconditions(expected: format, current: currentInputFormat)
+        inputNode.removeTap(onBus: 0)
 
         // Wrap installTap so NSException (e.g. AVAudioSession incompatible format)
         // is converted into a Swift error instead of crashing the app. See K2.
         do {
             _ = try ObjCExceptionCatcher.catching {
-                inputNode.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
+                inputNode.installTap(onBus: 0, bufferSize: 1024, format: currentInputFormat) { [weak self] buffer, _ in
                     self?.processPreviewBuffer(buffer)
                 }
             }
@@ -396,6 +463,7 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
 
         do {
             try engine.start()
+            previewRecoveryCoordinator.noteEngineStarted()
         } catch {
             inputNode.removeTap(onBus: 0)
             engine.stop()
@@ -408,6 +476,17 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
         engine.stop()
     }
 
+    @discardableResult
+    private func replacePreviewEngineForRecoveryIfNeeded(_ engine: AVAudioEngine) -> AVAudioEngine? {
+        let replacementEngine = AVAudioEngine()
+        let didReplace = previewLock.withLock { () -> Bool in
+            guard previewEngine === engine else { return false }
+            previewEngine = replacementEngine
+            return true
+        }
+        return didReplace ? replacementEngine : nil
+    }
+
     private func cleanupAfterFailedPreviewStart(_ engine: AVAudioEngine) {
         previewRecoveryCoordinator.transitionToIdle()
         removePreviewConfigurationObserver()
@@ -418,9 +497,20 @@ final class AudioDeviceService: ObservableObject, @unchecked Sendable {
             }
         }
         teardownPreviewEngine(engine)
+        previewEngineTeardownRetainer.retain(engine, for: Self.engineTeardownRetentionInterval)
         isPreviewActive = false
         previewAudioLevel = 0
         previewRawLevel = 0
+    }
+
+    private func validatePreviewTapInstallationPreconditions(expected: AVAudioFormat, current: AVAudioFormat) throws {
+        let currentSampleRate = current.sampleRate
+        let currentChannelCount = current.channelCount
+        let matchesExpected = currentSampleRate == expected.sampleRate && currentChannelCount == expected.channelCount
+
+        guard currentSampleRate > 0, currentChannelCount > 0, matchesExpected else {
+            throw AudioRecordingService.makeTransientFormatMismatchError(expected: expected, current: current)
+        }
     }
 
     // MARK: - CoreAudio Device Enumeration
@@ -862,3 +952,31 @@ private func audioStatusString(_ status: OSStatus) -> String {
     }
     return "\(status)"
 }
+
+#if DEBUG
+extension AudioDeviceService {
+    @discardableResult
+    func testingReplacePreviewEngineForRecoveryIfNeeded(_ engine: AVAudioEngine) -> AVAudioEngine? {
+        replacePreviewEngineForRecoveryIfNeeded(engine)
+    }
+
+    func testingSetPreviewEngine(_ engine: AVAudioEngine?, activeDeviceID: AudioDeviceID? = nil) {
+        previewLock.withLock {
+            previewEngine = engine
+            activePreviewDeviceID = activeDeviceID
+        }
+    }
+
+    func testingCurrentPreviewEngine() -> AVAudioEngine? {
+        previewLock.withLock { previewEngine }
+    }
+
+    func testingCurrentPreviewDeviceID() -> AudioDeviceID? {
+        previewLock.withLock { activePreviewDeviceID }
+    }
+
+    func testingValidatePreviewTapInstallationPreconditions(expected: AVAudioFormat, current: AVAudioFormat) throws {
+        try validatePreviewTapInstallationPreconditions(expected: expected, current: current)
+    }
+}
+#endif
